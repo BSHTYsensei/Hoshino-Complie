@@ -1,9 +1,12 @@
 name: 心似烟火DJ - AI分离与伴奏替换（单文件版）
 
 on:
-  push:
   workflow_dispatch:
-    
+  push:
+    paths:
+      - "音乐.zip"
+      - ".github/workflows/remix-music.yml"
+
 permissions:
   contents: read
 
@@ -65,8 +68,15 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip wheel setuptools
+          # Use matching CPU-only PyTorch wheels; the runner has no NVIDIA GPU.
+          # This prevents downloading multi-GB CUDA runtime libraries unnecessarily.
+          python -m pip install \
+            --index-url https://download.pytorch.org/whl/cpu \
+            --extra-index-url https://pypi.org/simple \
+            "torch==2.15.0+cpu" "torchvision==0.29.2+cpu"
           python -m pip install "audio-separator[cpu]==0.49.1" "librosa==0.11.0" "soundfile>=0.12,<0.14"
-          python -m pip show audio-separator librosa soundfile
+          python -m pip show audio-separator librosa soundfile torch torchvision
+          python -c "import torch; print('Torch:', torch.__version__, '| CUDA available:', torch.cuda.is_available())"
 
       - name: 写入内嵌处理脚本并执行
         shell: bash
@@ -114,43 +124,86 @@ jobs:
               root.addHandler(file_handler)
 
 
+          def decode_zip_member_name(item: zipfile.ZipInfo) -> str:
+              """Recover UTF-8 names from ZIPs that omit the UTF-8 filename flag.
+
+              The uploaded macOS ZIP stores UTF-8 filename bytes but does not set general
+              purpose bit 11. Python consequently decodes those bytes as CP437, producing
+              mojibake such as 'σ┐â...' and breaking Chinese filename matching. Reverse the
+              CP437 decoding and interpret the original bytes as UTF-8. If recovery fails,
+              retain the filename supplied by zipfile.
+              """
+              name = item.filename
+              if not (item.flag_bits & 0x800):
+                  try:
+                      recovered = name.encode("cp437").decode("utf-8")
+                      if recovered and "\ufffd" not in recovered:
+                          name = recovered
+                  except (UnicodeEncodeError, UnicodeDecodeError):
+                      pass
+              return name
+
+
           def safe_extract_audio(zip_path: Path, work_input: Path) -> list[Path]:
-              """Extract only audio files; ignore macOS metadata and prevent ZIP path traversal."""
+              """Extract audio only; repair common UTF-8 ZIP names and ignore macOS metadata."""
               work_input.mkdir(parents=True, exist_ok=True)
               extracted: list[Path] = []
               with zipfile.ZipFile(zip_path) as archive:
                   for item in archive.infolist():
                       if item.is_dir():
                           continue
-                      name = item.filename.replace("\\", "/")
+                      name = decode_zip_member_name(item).replace("\\", "/")
                       parts = Path(name).parts
                       if not parts or "__MACOSX" in parts or Path(name).name.startswith("._"):
                           continue
                       if Path(name).suffix.lower() not in AUDIO_EXTENSIONS:
                           continue
-                      # The output filename is flattened to avoid writing arbitrary ZIP paths.
+                      # Flatten paths so ZIP entries cannot write outside the work directory.
                       target = work_input / Path(name).name
                       if target.exists():
                           raise RuntimeError(f"ZIP 内存在重名音频文件：{target.name}")
+                      logging.info("识别 ZIP 音频文件名：%s", Path(name).name)
                       with archive.open(item, "r") as source, target.open("wb") as destination:
                           shutil.copyfileobj(source, destination)
                       extracted.append(target)
               return extracted
 
 
+          def probe_duration(path: Path) -> float:
+              """Read duration with ffprobe as a filename-independent fallback."""
+              result = subprocess.run(
+                  ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                   "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+                  check=True, capture_output=True, text=True,
+              )
+              return float(result.stdout.strip())
+
+
           def identify_tracks(files: list[Path]) -> tuple[Path, Path]:
-              if len(files) < 2:
-                  raise RuntimeError(f"压缩包中只找到 {len(files)} 个可用音频文件，至少需要原版和（改）版两首。")
+              if len(files) != 2:
+                  listing = "\\n".join(f"- {p.name}" for p in files)
+                  raise RuntimeError(
+                      f"压缩包中找到 {len(files)} 个目标音频文件；本任务需要且只需要两首。\\n" + listing
+                  )
               edited = [p for p in files if "改" in p.stem]
               original = [p for p in files if p not in edited]
-              if len(edited) != 1 or len(original) != 1:
-                  listing = "\n".join(f"- {p.name}" for p in files)
-                  raise RuntimeError(
-                      "无法唯一识别原版与（改）版。请确保 ZIP 中只有两首目标音频，且改版文件名包含“改”。\n" + listing
+              if len(edited) == 1 and len(original) == 1:
+                  return original[0], edited[0]
+
+              # Last-resort fallback for an archive with irrecoverable names: in this
+              # supplied pair the edited cut is roughly half the original's duration.
+              durations = {p: probe_duration(p) for p in files}
+              shorter, longer = sorted(files, key=lambda p: durations[p])
+              ratio = durations[longer] / max(durations[shorter], 0.001)
+              if ratio >= 1.25:
+                  logging.warning(
+                      "文件名无法区分版本，按时长兜底：原版 %.2fs (%s)，改版 %.2fs (%s)",
+                      durations[longer], longer.name, durations[shorter], shorter.name,
                   )
-              return original[0], edited[0]
+                  return longer, shorter
 
-
+              listing = "\\n".join(f"- {p.name}: {durations[p]:.2f}s" for p in files)
+              raise RuntimeError("无法可靠识别原版与（改）版：\\n" + listing)
           def separate_track(separator, output_dir: Path, source: Path, vocals_name: str, instrumental_name: str) -> tuple[Path, Path]:
               logging.info("开始分离：%s", source.name)
               returned = separator.separate(
@@ -472,7 +525,6 @@ jobs:
               except Exception:
                   logging.exception("处理失败。请下载 GitHub Actions artifact 中的 processing.log 查看原因。")
                   raise
-
           PY
           python "$RUNNER_TEMP/remix_music.py" --input-zip "音乐.zip" --output-dir "output"
 
