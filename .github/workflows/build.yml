@@ -1,0 +1,487 @@
+name: 心似烟火DJ - AI分离与伴奏替换（单文件版）
+
+on:
+  push:
+  workflow_dispatch:
+    
+permissions:
+  contents: read
+
+concurrency:
+  group: heart-fireworks-dj-remix
+  cancel-in-progress: false
+
+jobs:
+  remix:
+    # GitHub 托管的 Ubuntu runner 使用 CPU 推理；首次下载模型可能较慢。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    env:
+      AUDIO_SEPARATOR_MODEL_DIR: ${{ github.workspace }}/.cache/audio-separator-models
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      NUMEXPR_NUM_THREADS: "4"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v7
+
+      - name: 设置 Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: 检查输入 ZIP 并准备输出目录
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          if [[ ! -f "音乐.zip" ]]; then
+            echo "错误：仓库根目录没有找到 音乐.zip。"
+            echo "请把音乐.zip 上传到仓库根目录，然后重新运行此工作流。"
+            exit 1
+          fi
+          ls -lh "音乐.zip"
+
+      - name: 安装 FFmpeg
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version | head -n 2
+
+      - name: 缓存 BS-RoFormer 模型
+        uses: actions/cache@v4
+        with:
+          path: .cache/audio-separator-models
+          key: ${{ runner.os }}-bs-roformer-viperx-1297-audio-separator-0.49.1-v1
+
+      - name: 安装音频 AI 与处理依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install "audio-separator[cpu]==0.49.1" "librosa==0.11.0" "soundfile>=0.12,<0.14"
+          python -m pip show audio-separator librosa soundfile
+
+      - name: 写入内嵌处理脚本并执行
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/remix_music.py" <<'PY'
+          #!/usr/bin/env python3
+          # -*- coding: utf-8 -*-
+          """Separate two full-mix songs and rebuild original vocals over the edited backing."""
+
+          from __future__ import annotations
+
+          import argparse
+          import json
+          import logging
+          import math
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import zipfile
+          from pathlib import Path
+          from typing import Optional
+
+          import librosa
+          import numpy as np
+          import soundfile as sf
+
+          MODEL_FILENAME = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+          AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg"}
+          SAMPLE_RATE = 44_100
+
+
+          def configure_logging(output_dir: Path) -> None:
+              output_dir.mkdir(parents=True, exist_ok=True)
+              log_path = output_dir / "processing.log"
+              root = logging.getLogger()
+              root.setLevel(logging.INFO)
+              formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
+              console = logging.StreamHandler(sys.stdout)
+              console.setFormatter(formatter)
+              root.addHandler(console)
+              file_handler = logging.FileHandler(log_path, encoding="utf-8")
+              file_handler.setFormatter(formatter)
+              root.addHandler(file_handler)
+
+
+          def safe_extract_audio(zip_path: Path, work_input: Path) -> list[Path]:
+              """Extract only audio files; ignore macOS metadata and prevent ZIP path traversal."""
+              work_input.mkdir(parents=True, exist_ok=True)
+              extracted: list[Path] = []
+              with zipfile.ZipFile(zip_path) as archive:
+                  for item in archive.infolist():
+                      if item.is_dir():
+                          continue
+                      name = item.filename.replace("\\", "/")
+                      parts = Path(name).parts
+                      if not parts or "__MACOSX" in parts or Path(name).name.startswith("._"):
+                          continue
+                      if Path(name).suffix.lower() not in AUDIO_EXTENSIONS:
+                          continue
+                      # The output filename is flattened to avoid writing arbitrary ZIP paths.
+                      target = work_input / Path(name).name
+                      if target.exists():
+                          raise RuntimeError(f"ZIP 内存在重名音频文件：{target.name}")
+                      with archive.open(item, "r") as source, target.open("wb") as destination:
+                          shutil.copyfileobj(source, destination)
+                      extracted.append(target)
+              return extracted
+
+
+          def identify_tracks(files: list[Path]) -> tuple[Path, Path]:
+              if len(files) < 2:
+                  raise RuntimeError(f"压缩包中只找到 {len(files)} 个可用音频文件，至少需要原版和（改）版两首。")
+              edited = [p for p in files if "改" in p.stem]
+              original = [p for p in files if p not in edited]
+              if len(edited) != 1 or len(original) != 1:
+                  listing = "\n".join(f"- {p.name}" for p in files)
+                  raise RuntimeError(
+                      "无法唯一识别原版与（改）版。请确保 ZIP 中只有两首目标音频，且改版文件名包含“改”。\n" + listing
+                  )
+              return original[0], edited[0]
+
+
+          def separate_track(separator, output_dir: Path, source: Path, vocals_name: str, instrumental_name: str) -> tuple[Path, Path]:
+              logging.info("开始分离：%s", source.name)
+              returned = separator.separate(
+                  str(source),
+                  {"Vocals": vocals_name, "Instrumental": instrumental_name},
+              )
+              paths = [Path(p) for p in returned]
+              vocals = next((p for p in paths if p.stem == vocals_name), None)
+              instrumental = next((p for p in paths if p.stem == instrumental_name), None)
+              # Fallback to exact filename lookup in case a future package version returns a different value.
+              vocals = vocals or (output_dir / f"{vocals_name}.wav")
+              instrumental = instrumental or (output_dir / f"{instrumental_name}.wav")
+              if not vocals.exists() or not instrumental.exists():
+                  raise RuntimeError(
+                      f"{source.name} 的分离输出不完整。返回值：{returned!r}；输出目录：{output_dir}"
+                  )
+              logging.info("分离完成：%s", source.name)
+              return vocals, instrumental
+
+
+          def load_stereo(path: Path) -> tuple[np.ndarray, int]:
+              audio, sample_rate = sf.read(str(path), dtype="float32", always_2d=True)
+              if audio.shape[1] == 1:
+                  audio = np.repeat(audio, 2, axis=1)
+              elif audio.shape[1] > 2:
+                  audio = audio[:, :2]
+              if sample_rate != SAMPLE_RATE:
+                  channels = [
+                      librosa.resample(audio[:, ch], orig_sr=sample_rate, target_sr=SAMPLE_RATE)
+                      for ch in range(audio.shape[1])
+                  ]
+                  n = min(map(len, channels))
+                  audio = np.stack([c[:n] for c in channels], axis=1)
+                  sample_rate = SAMPLE_RATE
+              return np.nan_to_num(audio, copy=False), sample_rate
+
+
+          def estimate_bpm(audio: np.ndarray, sample_rate: int) -> Optional[float]:
+              """Estimate the dominant beat tempo; return None when the beat grid is unreliable."""
+              mono = np.mean(audio, axis=1)
+              if len(mono) < sample_rate * 8 or float(np.max(np.abs(mono))) < 1e-5:
+                  return None
+              analysis_sr = 22_050
+              mono = librosa.resample(mono, orig_sr=sample_rate, target_sr=analysis_sr)
+              tempo, beat_times = librosa.beat.beat_track(y=mono, sr=analysis_sr, units="time")
+              tempo_array = np.asarray(tempo).reshape(-1)
+              bpm = float(tempo_array[0]) if tempo_array.size else 0.0
+              if not np.isfinite(bpm) or bpm <= 0 or len(beat_times) < 12:
+                  return None
+              return bpm
+
+
+          def choose_tempo_rate(target_bpm: Optional[float], source_bpm: Optional[float]) -> tuple[float, Optional[float], Optional[float]]:
+              """Resolve half/double-time ambiguity and return librosa's playback-rate factor."""
+              if not target_bpm or not source_bpm:
+                  return 1.0, None, None
+              candidates = []
+              for target_multiplier in (0.5, 1.0, 2.0):
+                  for source_multiplier in (0.5, 1.0, 2.0):
+                      target = target_bpm * target_multiplier
+                      source = source_bpm * source_multiplier
+                      rate = target / source
+                      candidates.append((abs(math.log(rate)), rate, target, source))
+              # When two half/double-time interpretations imply the same rate, prefer
+              # keeping the original reference BPM as-is and adjust the edited track's
+              # half/double-time interpretation. This gives a more intuitive bar length
+              # for the loop crossfade.
+              _, rate, target_interpretation, source_interpretation = min(
+                  candidates,
+                  key=lambda x: (x[0], abs(math.log(x[2] / target_bpm)), abs(math.log(x[3] / source_bpm))),
+              )
+              # Avoid extreme time-stretch artifacts. If tempos are too far apart, keep the edit's natural tempo.
+              if not 0.80 <= rate <= 1.25:
+                  return 1.0, target_interpretation, source_interpretation
+              return rate, target_interpretation, source_interpretation
+
+
+          def stretch_stereo(audio: np.ndarray, rate: float) -> np.ndarray:
+              if abs(rate - 1.0) < 0.005:
+                  return audio.copy()
+              logging.info("伴奏速度匹配：time-stretch rate=%.4f（保留音高）", rate)
+              stretched_channels = [librosa.effects.time_stretch(audio[:, ch], rate=rate) for ch in range(audio.shape[1])]
+              common_length = min(len(channel) for channel in stretched_channels)
+              return np.stack([channel[:common_length] for channel in stretched_channels], axis=1).astype(np.float32)
+
+
+          def extend_with_loop_crossfade(
+              backing: np.ndarray,
+              target_frames: int,
+              sample_rate: int,
+              target_bpm: Optional[float],
+          ) -> tuple[np.ndarray, float, int]:
+              """Repeat the edited backing and blend each join over roughly two 4/4 bars."""
+              if len(backing) == 0:
+                  raise RuntimeError("（改）版伴奏分离结果为空。")
+              if target_bpm and target_bpm > 0:
+                  crossfade_seconds = min(6.0, max(1.5, 8.0 * 60.0 / target_bpm))
+              else:
+                  crossfade_seconds = 3.5
+              crossfade_frames = min(
+                  int(crossfade_seconds * sample_rate),
+                  max(1, len(backing) // 4),
+              )
+              loop_count = 1
+              result = backing.copy()
+              while len(result) < target_frames:
+                  n = min(crossfade_frames, len(result), len(backing))
+                  if n < 2:
+                      result = np.concatenate([result, backing], axis=0)
+                  else:
+                      phase = np.linspace(0.0, math.pi / 2.0, n, dtype=np.float32)[:, None]
+                      old_weight = np.cos(phase)
+                      new_weight = np.sin(phase)
+                      join = result[-n:] * old_weight + backing[:n] * new_weight
+                      result = np.concatenate([result[:-n], join, backing[n:]], axis=0)
+                  loop_count += 1
+              result = result[:target_frames].copy()
+              # Gentle end fade prevents a hard cut where the original vocal ends.
+              fade_frames = min(int(1.5 * sample_rate), len(result))
+              if fade_frames > 1:
+                  result[-fade_frames:] *= np.linspace(1.0, 0.0, fade_frames, dtype=np.float32)[:, None]
+              return result, crossfade_frames / sample_rate, loop_count
+
+
+          def fit_frames(audio: np.ndarray, target_frames: int) -> np.ndarray:
+              if len(audio) >= target_frames:
+                  return audio[:target_frames].copy()
+              padding = np.zeros((target_frames - len(audio), audio.shape[1]), dtype=np.float32)
+              return np.concatenate([audio, padding], axis=0)
+
+
+          def export_audio(wav_path: Path, output_dir: Path, base_name: str) -> tuple[Path, Path]:
+              flac_path = output_dir / f"{base_name}.flac"
+              mp3_path = output_dir / f"{base_name}.mp3"
+              common = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(wav_path)]
+              subprocess.run(common + ["-c:a", "flac", "-compression_level", "8", str(flac_path)], check=True)
+              subprocess.run(common + ["-c:a", "libmp3lame", "-b:a", "320k", str(mp3_path)], check=True)
+              return flac_path, mp3_path
+
+
+          def save_stem_flac(source: Path, destination: Path) -> None:
+              subprocess.run(
+                  [
+                      "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+                      "-c:a", "flac", "-compression_level", "8", str(destination),
+                  ],
+                  check=True,
+              )
+
+
+          def main() -> int:
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--input-zip", default="音乐.zip")
+              parser.add_argument("--output-dir", default="output")
+              args = parser.parse_args()
+
+              zip_path = Path(args.input_zip).resolve()
+              output_dir = Path(args.output_dir).resolve()
+              work_dir = output_dir / "work"
+              input_dir = work_dir / "input"
+              stems_dir = work_dir / "stems"
+              final_dir = output_dir / "final"
+              saved_stems_dir = output_dir / "stems"
+              model_dir = Path(os.environ.get("AUDIO_SEPARATOR_MODEL_DIR", ".cache/audio-separator-models")).resolve()
+
+              configure_logging(output_dir)
+              if not zip_path.is_file():
+                  raise FileNotFoundError(f"找不到输入压缩包：{zip_path}")
+              if shutil.which("ffmpeg") is None:
+                  raise RuntimeError("未检测到 FFmpeg。请在 GitHub Actions 中安装 ffmpeg。")
+
+              for directory in (input_dir, stems_dir, final_dir, saved_stems_dir, model_dir):
+                  directory.mkdir(parents=True, exist_ok=True)
+
+              logging.info("读取输入压缩包：%s", zip_path.name)
+              audio_files = safe_extract_audio(zip_path, input_dir)
+              original_path, edited_path = identify_tracks(audio_files)
+              logging.info("识别原版：%s", original_path.name)
+              logging.info("识别改版：%s", edited_path.name)
+
+              # Import only after the input archive has been validated.
+              from audio_separator.separator import Separator
+              import torch
+
+              torch.set_num_threads(min(4, os.cpu_count() or 4))
+              separator = Separator(
+                  log_level=logging.INFO,
+                  model_file_dir=str(model_dir),
+                  output_dir=str(stems_dir),
+                  output_format="WAV",
+                  normalization_threshold=0.9,
+                  use_soundfile=True,
+              )
+              logging.info("载入模型：%s", MODEL_FILENAME)
+              separator.load_model(model_filename=MODEL_FILENAME)
+
+              original_vocals_wav, original_inst_wav = separate_track(
+                  separator, stems_dir, original_path, "original_vocals", "original_instrumental"
+              )
+              edited_vocals_wav, edited_inst_wav = separate_track(
+                  separator, stems_dir, edited_path, "edited_vocals_reference", "edited_instrumental_main"
+              )
+
+              original_vocals, sr = load_stereo(original_vocals_wav)
+              original_instrumental, _ = load_stereo(original_inst_wav)
+              edited_vocals, _ = load_stereo(edited_vocals_wav)
+              edited_instrumental, _ = load_stereo(edited_inst_wav)
+
+              target_duration = len(original_vocals) / sr
+              edited_music_duration = len(edited_instrumental) / sr
+              original_bpm = estimate_bpm(original_instrumental, sr)
+              edited_bpm = estimate_bpm(edited_instrumental, sr)
+              stretch_rate, target_bpm_interpretation, edited_bpm_interpretation = choose_tempo_rate(
+                  original_bpm, edited_bpm
+              )
+
+              logging.info("原版人声目标时长：%.3f 秒", target_duration)
+              logging.info("改版原始伴奏时长：%.3f 秒", edited_music_duration)
+              logging.info("原版伴奏节奏估计：%s BPM", f"{original_bpm:.2f}" if original_bpm else "无法可靠估计")
+              logging.info("改版伴奏节奏估计：%s BPM", f"{edited_bpm:.2f}" if edited_bpm else "无法可靠估计")
+
+              tempo_matched_backing = stretch_stereo(edited_instrumental, stretch_rate)
+              backing_bpm_for_loop = target_bpm_interpretation or original_bpm
+              extended_backing, crossfade_seconds, loop_count = extend_with_loop_crossfade(
+                  tempo_matched_backing,
+                  len(original_vocals),
+                  sr,
+                  backing_bpm_for_loop,
+              )
+              vocals = fit_frames(original_vocals, len(extended_backing))
+
+              # Preserve a little vocal headroom; duck the edited backing slightly to avoid masking lyrics.
+              mix = vocals * 1.00 + extended_backing * 0.82
+              peak = float(np.max(np.abs(mix))) if mix.size else 0.0
+              if peak > 0.89125:  # -1 dBFS peak ceiling; single gain stage, no hard clipping.
+                  mix *= 0.89125 / peak
+              mix = np.clip(mix, -0.999, 0.999)
+
+              temporary_mix = final_dir / "mix_master_tmp.wav"
+              sf.write(str(temporary_mix), mix, sr, subtype="PCM_24")
+              basename = "心似烟火DJ_原版人声_改版伴奏_延长混音"
+              final_flac, final_mp3 = export_audio(temporary_mix, final_dir, basename)
+              temporary_mix.unlink(missing_ok=True)
+
+              # Archive all four AI-separated stems losslessly for inspection.
+              stem_pairs = [
+                  (original_vocals_wav, saved_stems_dir / "01_原版人声.flac"),
+                  (original_inst_wav, saved_stems_dir / "02_原版原伴奏_节奏参考.flac"),
+                  (edited_vocals_wav, saved_stems_dir / "03_改版人声_参考.flac"),
+                  (edited_inst_wav, saved_stems_dir / "04_改版伴奏_主伴奏.flac"),
+              ]
+              for source, destination in stem_pairs:
+                  save_stem_flac(source, destination)
+
+              report = {
+                  "model": MODEL_FILENAME,
+                  "separator": "audio-separator 0.49.1 / BS-RoFormer-Viperx-1297",
+                  "source_original": original_path.name,
+                  "source_edited": edited_path.name,
+                  "original_vocals_duration_seconds": round(target_duration, 3),
+                  "edited_instrumental_duration_seconds": round(edited_music_duration, 3),
+                  "original_instrumental_bpm_estimate": round(original_bpm, 3) if original_bpm else None,
+                  "edited_instrumental_bpm_estimate": round(edited_bpm, 3) if edited_bpm else None,
+                  "time_stretch_rate": round(stretch_rate, 5),
+                  "crossfade_seconds": round(crossfade_seconds, 3),
+                  "loop_count_including_first_play": loop_count,
+                  "final_duration_seconds": round(len(extended_backing) / sr, 3),
+                  "sample_rate_hz": sr,
+                  "final_flac": final_flac.name,
+                  "final_mp3": final_mp3.name,
+                  "notes": [
+                      "原版人声为主声轨。",
+                      "改版分离出的伴奏为主伴奏；通过节奏估计进行有限幅度的保音高速度匹配，并用交叉淡化循环延长至原版人声时长。",
+                      "AI 分离可能残留少量串音、混响或鼓点伪影；自动 BPM 估计也可能存在半拍/双拍歧义。",
+                      "FLAC 仅代表本次混音结果无损封装，不会恢复 128 kbps 改版 MP3 原本已经丢失的细节。",
+                  ],
+              }
+              (output_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+              readme = f"""心似烟火DJ - AI 分离与伴奏替换结果
+
+          最终文件：
+          - final/{final_mp3.name}  （MP3 320 kbps）
+          - final/{final_flac.name} （FLAC）
+
+          音轨处理：
+          - 主人声：原版《{original_path.name}》的人声分离结果
+          - 主伴奏：《{edited_path.name}》的伴奏分离结果
+          - 原版伴奏只用于估计原版节奏，不会混入最终背景音乐
+          - 改版伴奏会按检测到的节奏进行有限幅度的保音高速度匹配，并通过交叉淡化循环延长到原版人声时长
+
+          中间音轨位于 stems/，包括原版人声、原版伴奏参考、改版人声参考和改版主伴奏。
+
+          注意：AI 分离不是无损拆轨，可能出现轻微人声残留、混响或鼓点伪影。若改版与原版的编曲/小节结构不同，仅靠自动节奏匹配不能保证每一句人声都与鼓点完全贴合。
+          FLAC 是对最终混音结果的无损封装，但改版源文件为 128 kbps MP3，因此不能称为真正的高解析母带。
+
+          模型：{MODEL_FILENAME}
+          原版人声时长：{target_duration:.2f} 秒
+          改版伴奏原始时长：{edited_music_duration:.2f} 秒
+          原版伴奏 BPM 估计：{original_bpm if original_bpm else '不可用'}
+          改版伴奏 BPM 估计：{edited_bpm if edited_bpm else '不可用'}
+          速度匹配 rate：{stretch_rate:.4f}
+          交叉淡化时长：{crossfade_seconds:.2f} 秒
+          循环播放次数（含首次）：{loop_count}
+          """
+              (output_dir / "README_处理说明.txt").write_text(readme, encoding="utf-8")
+
+              # Remove bulky temporary WAV stems after all FLAC stem copies are safely written.
+              shutil.rmtree(work_dir, ignore_errors=True)
+              logging.info("全部完成。最终时长：%.2f 秒。", len(extended_backing) / sr)
+              logging.info("最终 MP3：%s", final_mp3)
+              logging.info("最终 FLAC：%s", final_flac)
+              return 0
+
+
+          if __name__ == "__main__":
+              try:
+                  raise SystemExit(main())
+              except Exception:
+                  logging.exception("处理失败。请下载 GitHub Actions artifact 中的 processing.log 查看原因。")
+                  raise
+
+          PY
+          python "$RUNNER_TEMP/remix_music.py" --input-zip "音乐.zip" --output-dir "output"
+
+      - name: 上传最终音频、中间音轨和日志
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: 心似烟火DJ-最终混音与分离音轨
+          path: output/
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
