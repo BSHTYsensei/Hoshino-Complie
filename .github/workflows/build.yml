@@ -1,7 +1,13 @@
-name: 心似烟火DJ - AI分离与伴奏替换（单文件版）
+name: 心似烟火DJ - AI分离与伴奏替换（单文件稳定加速版）
 
 on:
   workflow_dispatch:
+    inputs:
+      runner_label:
+        description: "Runner 标签。默认 ubuntu-24.04；只有组织已配置更大 Runner 时才填写其标签。"
+        required: false
+        default: "ubuntu-24.04"
+        type: string
   push:
     paths:
       - "音乐.zip"
@@ -16,21 +22,43 @@ concurrency:
 
 jobs:
   remix:
-    # GitHub 托管的 Ubuntu runner 使用 CPU 推理；首次下载模型可能较慢。
-    runs-on: ubuntu-24.04
+    # 默认使用公开仓库标准 Ubuntu Runner。若组织已配置更大 CPU/GPU Runner，可在手动运行时传入它的标签。
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.runner_label) || 'ubuntu-24.04' }}
     timeout-minutes: 360
 
     env:
       AUDIO_SEPARATOR_MODEL_DIR: ${{ github.workspace }}/.cache/audio-separator-models
-      OMP_NUM_THREADS: "4"
-      MKL_NUM_THREADS: "4"
-      OPENBLAS_NUM_THREADS: "4"
-      NUMEXPR_NUM_THREADS: "4"
       PYTHONUNBUFFERED: "1"
 
     steps:
       - name: 检出仓库
         uses: actions/checkout@v7
+
+      - name: 检测 Runner 硬件并自动设置 CPU 线程
+        id: hardware
+        shell: bash
+        run: |
+          set -euo pipefail
+          CPU_COUNT="$(nproc)"
+          THREADS="$CPU_COUNT"
+          if (( THREADS > 16 )); then THREADS=16; fi
+          if (( THREADS < 1 )); then THREADS=1; fi
+          echo "检测到 CPU：$CPU_COUNT 核；设置计算线程：$THREADS"
+          echo "CPU_THREADS=$THREADS" >> "$GITHUB_ENV"
+          echo "OMP_NUM_THREADS=$THREADS" >> "$GITHUB_ENV"
+          echo "MKL_NUM_THREADS=$THREADS" >> "$GITHUB_ENV"
+          echo "OPENBLAS_NUM_THREADS=$THREADS" >> "$GITHUB_ENV"
+          echo "NUMEXPR_NUM_THREADS=$THREADS" >> "$GITHUB_ENV"
+          if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+            echo "gpu=true" >> "$GITHUB_OUTPUT"
+            nvidia-smi
+          else
+            echo "gpu=false" >> "$GITHUB_OUTPUT"
+            echo "未检测到 NVIDIA GPU，将使用 CPU 推理。"
+          fi
+          lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket)' || true
+          free -h || true
+          df -h . | tail -n 1 || true
 
       - name: 设置 Python 3.12
         uses: actions/setup-python@v7
@@ -63,13 +91,13 @@ jobs:
           path: .cache/audio-separator-models
           key: ${{ runner.os }}-bs-roformer-viperx-1297-audio-separator-0.49.1-v1
 
-      - name: 安装音频 AI 与处理依赖
+      - name: 安装音频 AI 依赖（CPU）
+        if: steps.hardware.outputs.gpu != 'true'
         shell: bash
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip wheel setuptools
-          # Use matching CPU-only PyTorch wheels; the runner has no NVIDIA GPU.
-          # This prevents downloading multi-GB CUDA runtime libraries unnecessarily.
+          # 显式安装 CPU-only PyTorch，避免把数 GB 的 CUDA 运行库下载到普通 Runner。
           python -m pip install \
             --index-url https://download.pytorch.org/whl/cpu \
             --extra-index-url https://pypi.org/simple \
@@ -77,6 +105,22 @@ jobs:
           python -m pip install "audio-separator[cpu]==0.49.1" "librosa==0.11.0" "soundfile>=0.12,<0.14"
           python -m pip show audio-separator librosa soundfile torch torchvision
           python -c "import torch; print('Torch:', torch.__version__, '| CUDA available:', torch.cuda.is_available())"
+
+      - name: 安装音频 AI 依赖（NVIDIA GPU）
+        if: steps.hardware.outputs.gpu == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip wheel setuptools
+          # Audio Separator 官方 GPU extra 会配置 CUDA 版 PyTorch 与 ONNX Runtime。
+          python -m pip install "audio-separator[gpu]==0.49.1" "librosa==0.11.0" "soundfile>=0.12,<0.14"
+          python -m pip show audio-separator librosa soundfile torch torchvision
+          python - <<'PYTORCH'
+          import torch
+          print('Torch:', torch.__version__, '| CUDA available:', torch.cuda.is_available())
+          if torch.cuda.is_available():
+              print('GPU:', torch.cuda.get_device_name(0))
+          PYTORCH
 
       - name: 写入内嵌处理脚本并执行
         shell: bash
@@ -204,12 +248,52 @@ jobs:
 
               listing = "\\n".join(f"- {p.name}: {durations[p]:.2f}s" for p in files)
               raise RuntimeError("无法可靠识别原版与（改）版：\\n" + listing)
+          def prepare_pcm24_input(source: Path, prepared_dir: Path) -> Path:
+              """Convert compressed inputs to PCM_24 WAV before separation.
+
+              MP3 containers can expose an MPEG subtype to audio-separator. When
+              use_soundfile=True, some audio-separator versions mistakenly reuse
+              that MP3 subtype while writing a WAV stem, producing
+              'Supported file format but unsupported encoding'. PCM_24 WAV makes
+              the source subtype valid for WAV/libsoundfile stem output.
+              """
+              prepared_dir.mkdir(parents=True, exist_ok=True)
+              target = prepared_dir / f"{source.stem}_pcm24.wav"
+              logging.info("转换分离输入为 24-bit PCM WAV：%s", source.name)
+              subprocess.run(
+                  [
+                      "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                      "-i", str(source), "-map", "0:a:0", "-vn",
+                      "-ac", "2", "-ar", str(SAMPLE_RATE),
+                      "-c:a", "pcm_s24le", str(target),
+                  ],
+                  check=True,
+              )
+              info = sf.info(str(target))
+              if info.subtype != "PCM_24" or info.channels != 2 or info.samplerate != SAMPLE_RATE:
+                  raise RuntimeError(
+                      f"PCM 预转换校验失败：{target.name} / {info.subtype} / "
+                      f"{info.channels}ch / {info.samplerate}Hz"
+                  )
+              logging.info("PCM 输入校验通过：%s，%.2f 秒", info.subtype, info.duration)
+              return target
+
+
           def separate_track(separator, output_dir: Path, source: Path, vocals_name: str, instrumental_name: str) -> tuple[Path, Path]:
               logging.info("开始分离：%s", source.name)
-              returned = separator.separate(
-                  str(source),
-                  {"Vocals": vocals_name, "Instrumental": instrumental_name},
-              )
+              custom_names = {"Vocals": vocals_name, "Instrumental": instrumental_name}
+              try:
+                  returned = separator.separate(str(source), custom_names)
+              except Exception as exc:
+                  message = str(exc).lower()
+                  if "unsupported encoding" not in message and "audioexporterror" not in message:
+                      raise
+                  logging.warning(
+                      "SoundFile 输出编码仍不兼容，自动切换到 FFmpeg/Pydub 输出后重试：%s",
+                      source.name,
+                  )
+                  separator.use_soundfile = False
+                  returned = separator.separate(str(source), custom_names)
               paths = [Path(p) for p in returned]
               vocals = next((p for p in paths if p.stem == vocals_name), None)
               instrumental = next((p for p in paths if p.stem == instrumental_name), None)
@@ -365,6 +449,7 @@ jobs:
               work_dir = output_dir / "work"
               input_dir = work_dir / "input"
               stems_dir = work_dir / "stems"
+              prepared_dir = work_dir / "prepared"
               final_dir = output_dir / "final"
               saved_stems_dir = output_dir / "stems"
               model_dir = Path(os.environ.get("AUDIO_SEPARATOR_MODEL_DIR", ".cache/audio-separator-models")).resolve()
@@ -375,7 +460,7 @@ jobs:
               if shutil.which("ffmpeg") is None:
                   raise RuntimeError("未检测到 FFmpeg。请在 GitHub Actions 中安装 ffmpeg。")
 
-              for directory in (input_dir, stems_dir, final_dir, saved_stems_dir, model_dir):
+              for directory in (input_dir, stems_dir, prepared_dir, final_dir, saved_stems_dir, model_dir):
                   directory.mkdir(parents=True, exist_ok=True)
 
               logging.info("读取输入压缩包：%s", zip_path.name)
@@ -383,28 +468,48 @@ jobs:
               original_path, edited_path = identify_tracks(audio_files)
               logging.info("识别原版：%s", original_path.name)
               logging.info("识别改版：%s", edited_path.name)
+              original_separator_input = prepare_pcm24_input(original_path, prepared_dir)
+              edited_separator_input = prepare_pcm24_input(edited_path, prepared_dir)
 
               # Import only after the input archive has been validated.
               from audio_separator.separator import Separator
               import torch
 
-              torch.set_num_threads(min(4, os.cpu_count() or 4))
-              separator = Separator(
+              cpu_threads = min(16, max(1, int(os.environ.get("CPU_THREADS", os.cpu_count() or 4))))
+              torch.set_num_threads(cpu_threads)
+              try:
+                  torch.set_num_interop_threads(min(4, cpu_threads))
+              except RuntimeError:
+                  pass
+              logging.info("PyTorch CPU 线程数：%d", cpu_threads)
+              separator_options = dict(
                   log_level=logging.INFO,
                   model_file_dir=str(model_dir),
                   output_dir=str(stems_dir),
                   output_format="WAV",
                   normalization_threshold=0.9,
+                  # Inputs are preconverted to PCM_24 WAV, so SoundFile writes valid PCM_24 WAV stems.
                   use_soundfile=True,
               )
+              if torch.cuda.is_available():
+                  logging.info("检测到 CUDA GPU，BS-RoFormer 启用已验证的 native FP16 推理。")
+                  separator_options["use_native_fp16"] = True
+              else:
+                  logging.info("当前没有 CUDA GPU，使用 %d 个 CPU 线程推理。", cpu_threads)
+              separator = Separator(**separator_options)
               logging.info("载入模型：%s", MODEL_FILENAME)
               separator.load_model(model_filename=MODEL_FILENAME)
+              logging.info(
+                  "模型有效推理精度：%s；Torch Compile：%s",
+                  getattr(separator, "effective_precision", "unknown"),
+                  getattr(separator, "effective_torch_compile", "unknown"),
+              )
 
               original_vocals_wav, original_inst_wav = separate_track(
-                  separator, stems_dir, original_path, "original_vocals", "original_instrumental"
+                  separator, stems_dir, original_separator_input, "original_vocals", "original_instrumental"
               )
               edited_vocals_wav, edited_inst_wav = separate_track(
-                  separator, stems_dir, edited_path, "edited_vocals_reference", "edited_instrumental_main"
+                  separator, stems_dir, edited_separator_input, "edited_vocals_reference", "edited_instrumental_main"
               )
 
               original_vocals, sr = load_stereo(original_vocals_wav)
@@ -461,6 +566,8 @@ jobs:
               report = {
                   "model": MODEL_FILENAME,
                   "separator": "audio-separator 0.49.1 / BS-RoFormer-Viperx-1297",
+                  "separation_input": "FFmpeg PCM_24 WAV (44.1 kHz, stereo)",
+                  "output_backend": "SoundFile PCM_24 WAV; FFmpeg/Pydub fallback if unsupported encoding recurs",
                   "source_original": original_path.name,
                   "source_edited": edited_path.name,
                   "original_vocals_duration_seconds": round(target_duration, 3),
@@ -477,6 +584,7 @@ jobs:
                   "notes": [
                       "原版人声为主声轨。",
                       "改版分离出的伴奏为主伴奏；通过节奏估计进行有限幅度的保音高速度匹配，并用交叉淡化循环延长至原版人声时长。",
+                      "输入 MP3 先转为 44.1 kHz、24-bit PCM WAV，避免把 MP3 编码子类型错误传给 WAV 输出器；若 SoundFile 仍报编码错误，会自动切换 FFmpeg/Pydub 重试。",
                       "AI 分离可能残留少量串音、混响或鼓点伪影；自动 BPM 估计也可能存在半拍/双拍歧义。",
                       "FLAC 仅代表本次混音结果无损封装，不会恢复 128 kbps 改版 MP3 原本已经丢失的细节。",
                   ],
@@ -496,6 +604,7 @@ jobs:
           - 改版伴奏会按检测到的节奏进行有限幅度的保音高速度匹配，并通过交叉淡化循环延长到原版人声时长
 
           中间音轨位于 stems/，包括原版人声、原版伴奏参考、改版人声参考和改版主伴奏。
+          分离前先使用 FFmpeg 转成 44.1 kHz、24-bit PCM WAV，规避 MP3 subtype 与 WAV writer 不兼容；若 SoundFile 仍失败，会自动使用 FFmpeg/Pydub 重试。
 
           注意：AI 分离不是无损拆轨，可能出现轻微人声残留、混响或鼓点伪影。若改版与原版的编曲/小节结构不同，仅靠自动节奏匹配不能保证每一句人声都与鼓点完全贴合。
           FLAC 是对最终混音结果的无损封装，但改版源文件为 128 kbps MP3，因此不能称为真正的高解析母带。
