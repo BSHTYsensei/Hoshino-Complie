@@ -1,12 +1,12 @@
-name: 心似烟火DJ - AI分离与伴奏替换（单文件稳定加速版）
+name: 心似烟火DJ - AI分离与伴奏替换（自动续跑修复版）
 
 on:
   workflow_dispatch:
     inputs:
-      runner_label:
-        description: "Runner 标签。默认 ubuntu-24.04；只有组织已配置更大 Runner 时才填写其标签。"
+      runner_labels:
+        description: 'Runner 标签 JSON 数组。默认 ["ubuntu-24.04"]；GPU 自托管示例 ["self-hosted","linux","x64","gpu"]。'
         required: false
-        default: "ubuntu-24.04"
+        default: '["ubuntu-24.04"]'
         type: string
   push:
     paths:
@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: heart-fireworks-dj-remix
@@ -22,8 +23,8 @@ concurrency:
 
 jobs:
   remix:
-    # 默认使用公开仓库标准 Ubuntu Runner。若组织已配置更大 CPU/GPU Runner，可在手动运行时传入它的标签。
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.runner_label) || 'ubuntu-24.04' }}
+    # 默认标准 Runner；可在 workflow_dispatch 中传入已配置的多标签 Runner JSON 数组。
+    runs-on: ${{ fromJSON(inputs.runner_labels || '["ubuntu-24.04"]') }}
     timeout-minutes: 360
 
     env:
@@ -76,6 +77,172 @@ jobs:
             exit 1
           fi
           ls -lh "音乐.zip"
+
+      - name: 自动恢复上次运行已完成的分离音轨（避免重复耗时）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PYRESUME'
+          import hashlib
+          import io
+          import json
+          import os
+          import urllib.request
+          import urllib.error
+          import zipfile
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          current_run = int(os.environ["GITHUB_RUN_ID"])
+          token = os.environ["GH_TOKEN"]
+          input_zip = Path("音乐.zip")
+          wanted = {
+              "original_vocals.wav",
+              "original_instrumental.wav",
+              "edited_vocals_reference.wav",
+              "edited_instrumental_main.wav",
+          }
+          audio_exts = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg"}
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          api_opener = urllib.request.build_opener(NoRedirect)
+
+          def request(url):
+              req = urllib.request.Request(url, headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "music-remix-checkpoint-resume",
+              })
+              try:
+                  with api_opener.open(req, timeout=120) as response:
+                      return response.read()
+              except urllib.error.HTTPError as exc:
+                  if exc.code not in (301, 302, 303, 307, 308):
+                      raise
+                  signed_url = exc.headers.get("Location")
+                  if not signed_url:
+                      raise RuntimeError("GitHub Artifact 下载重定向没有 Location。")
+                  # The redirect URL is already signed; deliberately do not forward GITHUB_TOKEN.
+                  with urllib.request.urlopen(signed_url, timeout=300) as response:
+                      return response.read()
+
+          def recovered_zip_name(info):
+              name = info.filename
+              if not (info.flag_bits & 0x800):
+                  try:
+                      candidate = name.encode("cp437").decode("utf-8")
+                      if candidate and "\ufffd" not in candidate:
+                          name = candidate
+                  except (UnicodeEncodeError, UnicodeDecodeError):
+                      pass
+              return name
+
+          def current_input_hashes():
+              with zipfile.ZipFile(input_zip) as archive:
+                  hashes = []
+                  for info in archive.infolist():
+                      name = recovered_zip_name(info)
+                      if info.is_dir() or Path(name).suffix.lower() not in audio_exts:
+                          continue
+                      if "__MACOSX" in Path(name).parts or Path(name).name.startswith("._"):
+                          continue
+                      hashes.append(hashlib.sha256(archive.read(info)).hexdigest())
+              return sorted(hashes)
+
+          def artifact_input_hashes(archive):
+              hashes = []
+              for info in archive.infolist():
+                  name = info.filename.replace("\\", "/")
+                  if not name.startswith("work/input/") or info.is_dir():
+                      continue
+                  if Path(name).suffix.lower() not in audio_exts:
+                      continue
+                  hashes.append(hashlib.sha256(archive.read(info)).hexdigest())
+              return sorted(hashes)
+
+          try:
+              current_hashes = current_input_hashes()
+              if len(current_hashes) != 2:
+                  print(f"检查点恢复跳过：当前 ZIP 中检测到 {len(current_hashes)} 个音频文件，不是预期的 2 个。")
+                  raise SystemExit(0)
+
+              headers = None
+              current = json.loads(request(
+                  f"https://api.github.com/repos/{repo}/actions/runs/{current_run}"
+              ))
+              workflow_id = current.get("workflow_id")
+              runs = json.loads(request(
+                  f"https://api.github.com/repos/{repo}/actions/runs?per_page=50"
+              )).get("workflow_runs", [])
+              runs = sorted(
+                  (r for r in runs if r.get("id") != current_run
+                   and r.get("workflow_id") == workflow_id
+                   and r.get("status") == "completed"),
+                  key=lambda r: r.get("id", 0), reverse=True,
+              )
+
+              restored = False
+              for run in runs:
+                  run_id = run["id"]
+                  artifacts = json.loads(request(
+                      f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"
+                  )).get("artifacts", [])
+                  candidates = [a for a in artifacts if not a.get("expired") and
+                                a.get("name") == "心似烟火DJ-最终混音与分离音轨"]
+                  if not candidates:
+                      continue
+                  artifact = max(candidates, key=lambda a: a.get("created_at", ""))
+                  payload = request(artifact["archive_download_url"])
+                  with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                      previous_hashes = artifact_input_hashes(archive)
+                      if previous_hashes != current_hashes:
+                          print(f"运行 {run_id} 的 Artifact 与当前音乐.zip 不一致，跳过。")
+                          continue
+
+                      available = {Path(n).name: n for n in archive.namelist()
+                                   if n.replace("\\", "/").startswith("work/stems/")}
+                      required = {"original_vocals.wav", "original_instrumental.wav"}
+                      if not required.issubset(available):
+                          print(f"运行 {run_id} 的 Artifact 没有完整原版人声/伴奏，继续查找更早检查点。")
+                          continue
+
+                      target_dir = Path("output/work/stems")
+                      target_dir.mkdir(parents=True, exist_ok=True)
+                      copied = []
+                      for filename in wanted:
+                          member = available.get(filename)
+                          if not member:
+                              continue
+                          data = archive.read(member)
+                          if len(data) < 1_000_000:
+                              continue
+                          destination = target_dir / filename
+                          destination.write_bytes(data)
+                          copied.append(filename)
+                      if not required.issubset(set(copied)):
+                          print(f"运行 {run_id} 的原版检查点文件不完整，跳过。")
+                          for filename in copied:
+                              (target_dir / filename).unlink(missing_ok=True)
+                          continue
+                      print(f"已从历史运行 {run_id} 恢复：{', '.join(copied)}")
+                      print("输入 ZIP SHA256 集合一致；后续脚本会校验 WAV 时长并跳过已完成的分离。")
+                      restored = True
+                      break
+
+              if not restored:
+                  print("没有找到与当前音乐.zip 匹配的历史检查点，将正常开始分离。")
+          except SystemExit:
+              raise
+          except Exception as exc:
+              # Recovery is best-effort. A GitHub API/network issue must not block a fresh run.
+              print(f"警告：自动恢复检查点失败，将正常处理：{type(exc).__name__}: {exc}")
+          PYRESUME
 
       - name: 安装 FFmpeg
         shell: bash
@@ -279,7 +446,42 @@ jobs:
               return target
 
 
+          def _valid_stem_file(path: Path, expected_duration: float) -> bool:
+              if not path.is_file() or path.stat().st_size < 1_000_000:
+                  return False
+              try:
+                  duration = probe_duration(path)
+                  return abs(duration - expected_duration) <= max(1.5, expected_duration * 0.01)
+              except Exception:
+                  return False
+
+
+          def cached_stem_pair(output_dir: Path, source: Path, vocals_name: str, instrumental_name: str):
+              expected_duration = probe_duration(source)
+              vocals = output_dir / f"{vocals_name}.wav"
+              instrumental = output_dir / f"{instrumental_name}.wav"
+              if (_valid_stem_file(vocals, expected_duration)
+                      and _valid_stem_file(instrumental, expected_duration)):
+                  return vocals, instrumental
+              return None
+
+
           def separate_track(separator, output_dir: Path, source: Path, vocals_name: str, instrumental_name: str) -> tuple[Path, Path]:
+              """Reuse checkpoint stems first; resolve audio-separator's relative return names against output_dir."""
+              output_dir.mkdir(parents=True, exist_ok=True)
+              cached = cached_stem_pair(output_dir, source, vocals_name, instrumental_name)
+              if cached:
+                  logging.info(
+                      "复用已验证的分离检查点，跳过耗时推理：%s（%.2f 秒）",
+                      source.name, probe_duration(source),
+                  )
+                  return cached
+              if separator is None:
+                  raise RuntimeError(f"{source.name} 缺少有效检查点，但模型尚未初始化。")
+              expected_vocals = output_dir / f"{vocals_name}.wav"
+              expected_instrumental = output_dir / f"{instrumental_name}.wav"
+              expected_duration = probe_duration(source)
+
               logging.info("开始分离：%s", source.name)
               custom_names = {"Vocals": vocals_name, "Instrumental": instrumental_name}
               try:
@@ -294,17 +496,28 @@ jobs:
                   )
                   separator.use_soundfile = False
                   returned = separator.separate(str(source), custom_names)
-              paths = [Path(p) for p in returned]
-              vocals = next((p for p in paths if p.stem == vocals_name), None)
-              instrumental = next((p for p in paths if p.stem == instrumental_name), None)
-              # Fallback to exact filename lookup in case a future package version returns a different value.
-              vocals = vocals or (output_dir / f"{vocals_name}.wav")
-              instrumental = instrumental or (output_dir / f"{instrumental_name}.wav")
-              if not vocals.exists() or not instrumental.exists():
+
+              resolved = {}
+              for value in returned:
+                  candidate = Path(value)
+                  # audio-separator 0.49.1 returns bare filenames (e.g. original_vocals.wav),
+                  # not paths rooted at its configured output_dir. Resolve them correctly.
+                  options = [candidate] if candidate.is_absolute() else [output_dir / candidate, candidate]
+                  for option in options:
+                      if option.is_file():
+                          resolved[option.stem] = option.resolve()
+                          break
+
+              vocals = resolved.get(vocals_name) or expected_vocals
+              instrumental = resolved.get(instrumental_name) or expected_instrumental
+              if (not _valid_stem_file(vocals, expected_duration)
+                      or not _valid_stem_file(instrumental, expected_duration)):
+                  present = sorted(p.name for p in output_dir.glob("*.wav"))
                   raise RuntimeError(
-                      f"{source.name} 的分离输出不完整。返回值：{returned!r}；输出目录：{output_dir}"
+                      f"{source.name} 的分离结果校验失败。返回值：{returned!r}；"
+                      f"已发现文件：{present!r}；输出目录：{output_dir}"
                   )
-              logging.info("分离完成：%s", source.name)
+              logging.info("分离完成并通过文件/时长校验：%s", source.name)
               return vocals, instrumental
 
 
@@ -471,39 +684,52 @@ jobs:
               original_separator_input = prepare_pcm24_input(original_path, prepared_dir)
               edited_separator_input = prepare_pcm24_input(edited_path, prepared_dir)
 
-              # Import only after the input archive has been validated.
-              from audio_separator.separator import Separator
-              import torch
-
-              cpu_threads = min(16, max(1, int(os.environ.get("CPU_THREADS", os.cpu_count() or 4))))
-              torch.set_num_threads(cpu_threads)
-              try:
-                  torch.set_num_interop_threads(min(4, cpu_threads))
-              except RuntimeError:
-                  pass
-              logging.info("PyTorch CPU 线程数：%d", cpu_threads)
-              separator_options = dict(
-                  log_level=logging.INFO,
-                  model_file_dir=str(model_dir),
-                  output_dir=str(stems_dir),
-                  output_format="WAV",
-                  normalization_threshold=0.9,
-                  # Inputs are preconverted to PCM_24 WAV, so SoundFile writes valid PCM_24 WAV stems.
-                  use_soundfile=True,
+              # Only load the neural model when at least one pair of stems is missing.
+              original_cached = cached_stem_pair(
+                  stems_dir, original_separator_input, "original_vocals", "original_instrumental"
               )
-              if torch.cuda.is_available():
-                  logging.info("检测到 CUDA GPU，BS-RoFormer 启用已验证的 native FP16 推理。")
-                  separator_options["use_native_fp16"] = True
+              edited_cached = cached_stem_pair(
+                  stems_dir, edited_separator_input, "edited_vocals_reference", "edited_instrumental_main"
+              )
+              separator = None
+              if original_cached and edited_cached:
+                  logging.info("两首音频的分离检查点均已验证，跳过模型加载。")
               else:
-                  logging.info("当前没有 CUDA GPU，使用 %d 个 CPU 线程推理。", cpu_threads)
-              separator = Separator(**separator_options)
-              logging.info("载入模型：%s", MODEL_FILENAME)
-              separator.load_model(model_filename=MODEL_FILENAME)
-              logging.info(
-                  "模型有效推理精度：%s；Torch Compile：%s",
-                  getattr(separator, "effective_precision", "unknown"),
-                  getattr(separator, "effective_torch_compile", "unknown"),
-              )
+                  from audio_separator.separator import Separator
+                  import torch
+
+                  cpu_threads = min(16, max(1, int(os.environ.get("CPU_THREADS", os.cpu_count() or 4))))
+                  torch.set_num_threads(cpu_threads)
+                  try:
+                      torch.set_num_interop_threads(min(4, cpu_threads))
+                  except RuntimeError:
+                      pass
+                  logging.info("PyTorch CPU 线程数：%d", cpu_threads)
+                  separator_options = dict(
+                      log_level=logging.INFO,
+                      model_file_dir=str(model_dir),
+                      output_dir=str(stems_dir),
+                      output_format="WAV",
+                      normalization_threshold=0.9,
+                      # Inputs are preconverted to PCM_24 WAV, so SoundFile writes valid PCM_24 WAV stems.
+                      use_soundfile=True,
+                  )
+                  if torch.cuda.is_available():
+                      logging.info("检测到 CUDA GPU，BS-RoFormer 启用 native FP16 推理。")
+                      separator_options["use_native_fp16"] = True
+                  else:
+                      logging.warning(
+                          "当前没有 CUDA GPU；本次将使用 %d 个 CPU 线程。BS-RoFormer 在标准 CPU Runner 上可能非常慢。",
+                          cpu_threads,
+                      )
+                  separator = Separator(**separator_options)
+                  logging.info("载入模型：%s", MODEL_FILENAME)
+                  separator.load_model(model_filename=MODEL_FILENAME)
+                  logging.info(
+                      "模型有效推理精度：%s；Torch Compile：%s",
+                      getattr(separator, "effective_precision", "unknown"),
+                      getattr(separator, "effective_torch_compile", "unknown"),
+                  )
 
               original_vocals_wav, original_inst_wav = separate_track(
                   separator, stems_dir, original_separator_input, "original_vocals", "original_instrumental"
@@ -568,6 +794,7 @@ jobs:
                   "separator": "audio-separator 0.49.1 / BS-RoFormer-Viperx-1297",
                   "separation_input": "FFmpeg PCM_24 WAV (44.1 kHz, stereo)",
                   "output_backend": "SoundFile PCM_24 WAV; FFmpeg/Pydub fallback if unsupported encoding recurs",
+                  "checkpoint_resume": "自动从最近一次同输入 ZIP 的历史 Actions Artifact 恢复已完成 stems；相对输出路径已修复。",
                   "source_original": original_path.name,
                   "source_edited": edited_path.name,
                   "original_vocals_duration_seconds": round(target_duration, 3),
@@ -620,8 +847,9 @@ jobs:
           """
               (output_dir / "README_处理说明.txt").write_text(readme, encoding="utf-8")
 
-              # Remove bulky temporary WAV stems after all FLAC stem copies are safely written.
-              shutil.rmtree(work_dir, ignore_errors=True)
+              # Keep the validated WAV stems in output/work/stems until artifact upload.
+              # This is intentional: if a later post-processing step fails, the next run can
+              # resume without repeating either multi-hour model inference pass.
               logging.info("全部完成。最终时长：%.2f 秒。", len(extended_backing) / sr)
               logging.info("最终 MP3：%s", final_mp3)
               logging.info("最终 FLAC：%s", final_flac)
@@ -637,6 +865,26 @@ jobs:
           PY
           python "$RUNNER_TEMP/remix_music.py" --input-zip "音乐.zip" --output-dir "output"
 
+      - name: 输出运行结果摘要
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## 心似烟火DJ 处理状态"
+            echo "- Runner: $RUNNER_NAME"
+            echo "- 运行编号: $GITHUB_RUN_ID"
+            if [[ -f output/report.json ]]; then
+              echo "- 混音报告: output/report.json"
+            fi
+            if [[ -f output/work/stems/original_vocals.wav ]]; then
+              echo "- 原版人声检查点: 已保留"
+            fi
+            if [[ -f output/work/stems/edited_instrumental_main.wav ]]; then
+              echo "- 改版伴奏检查点: 已保留"
+            fi
+            echo "- 失败时保留工作目录，后续运行会自动尝试续跑。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: 上传最终音频、中间音轨和日志
         if: always()
         uses: actions/upload-artifact@v7
@@ -644,5 +892,5 @@ jobs:
           name: 心似烟火DJ-最终混音与分离音轨
           path: output/
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14
           compression-level: 0
